@@ -1,7 +1,10 @@
 import json
 from io import BufferedIOBase
 from os.path import basename, isfile
+from time import sleep
 from typing import Union, Callable
+
+from websocket import WebSocketBadStatusException, WebSocketException
 
 from audoai.common import BaseAudoClient, MalformedFile, NoiseRemovalFailed, \
     try_get_json, AudoException, InsufficientCredits
@@ -10,6 +13,8 @@ from audoai.noise_removal.wav_audio_result import WavAudioResult
 
 class NoiseRemovalClient(BaseAudoClient):
     """Client to remove noise from audio files"""
+
+    max_reconnects = 5  # In a row, waiting a second longer each time
 
     def __init__(self, api_key: str, base_url: str = None):
         super().__init__(api_key, base_url)
@@ -126,32 +131,59 @@ class NoiseRemovalClient(BaseAudoClient):
         Wait for a noise removal job id to finish and return the result
         or raise an exception if processing fails
 
+        If the connection drops before the job is done, as when the server
+        restarts, it connects again: the server sends the job's state first.
+
         Args:
             job_id: Job id from create_job to monitor
             on_update: Function called with every new dict update object while in_progress or queued
         Returns:
             result: Audio result of job
         """
-        websocket = self.connect_websocket(job_id)
-        try:
-            for status_str in websocket:
+        failures = 0
+        while True:
+            try:
+                websocket = self.connect_websocket(job_id)
+            except WebSocketBadStatusException as e:
+                if 400 <= getattr(e, 'status_code', 0) < 500:  # Like a wrong API key
+                    raise
+            except (WebSocketException, OSError):
+                pass
+            else:
                 try:
-                    status = json.loads(status_str)
-                except ValueError:
-                    raise AudoException("Malformed response from server during websocket communication")
-                except OSError:
-                    raise AudoException("Network error while communicating to backend")
-
-                if on_update:
-                     on_update(status)
-                state = status['state']
-                if state in ['downloading', 'in_progress', 'queued']:
+                    for i, status_str in enumerate(websocket):
+                        if not status_str:  # The server closed it
+                            break
+                        if i > 0:  # Past the state it sends on connect
+                            failures = 0
+                        result = self._handle_update(status_str, job_id, on_update)
+                        if result is not None:
+                            return result
+                except (WebSocketException, OSError):
                     pass
-                elif state == 'failed':
-                    raise NoiseRemovalFailed(status.get('reason', ''))
-                elif state == 'succeeded':
-                    return WavAudioResult(self.base_url + status['downloadPath'], job_id)
-                else:
-                    raise AudoException("Server replied with unknown status: {}".format(status))
-        finally:
-            websocket.close()
+                finally:
+                    websocket.close()
+            failures += 1
+            if failures > self.max_reconnects:
+                raise AudoException("Lost the connection to the server while waiting for the job")
+            sleep(failures)
+
+    def _handle_update(
+        self, status_str: str, job_id: str, on_update: Callable[[dict], None]
+    ) -> Union[WavAudioResult, None]:
+        try:
+            status = json.loads(status_str)
+        except ValueError:
+            raise AudoException("Malformed response from server during websocket communication")
+
+        if on_update:
+            on_update(status)
+        state = status['state']
+        if state in ['downloading', 'in_progress', 'queued']:
+            return None
+        elif state == 'failed':
+            raise NoiseRemovalFailed(status.get('reason', ''))
+        elif state == 'succeeded':
+            return WavAudioResult(self.base_url + status['downloadPath'], job_id)
+        else:
+            raise AudoException("Server replied with unknown status: {}".format(status))
